@@ -1,18 +1,18 @@
 [package]
-name = "data_diff"
+name = "sigmaos-data-diff"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
 description = "SigmaOS component: data-diff"
-repository = "https://github.com/AaryanSinghChauhan09/data-diff"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-data-diff"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
 [lib]
-name = "data_diff_lib"
+name = "sigmaos_data_diff_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
@@ -21,6 +21,7 @@ thiserror = "1.0"
 log = "0.4"
 
 [dev-dependencies]
+serde_json = "1"
 pretty_assertions = "1.4"
 
 [features]
@@ -30,3 +31,7 @@ default = []
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[[bin]]
+name = "sigmaos-data-diff"
+path = "src/main.rs"

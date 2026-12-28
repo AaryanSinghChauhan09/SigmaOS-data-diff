@@ -1,445 +1,495 @@
-//! data-diff — SigmaOS data-diff component
+//! data-diff — line-based diff engine for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Patience-diff algorithm: unique common lines anchor the alignment,
+//! longest-increasing-subsequence keeps anchors ordered, and small
+//! anchor-free regions fall back to LCS dynamic programming. Emits
+//! unified (`diff -u`-style) hunks with configurable context.
+//!
+//! Inspired by GNU diffutils unified format; clean-room Rust.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::Path;
 
-/// Errors raised by this component.
+/// Diff errors.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+pub enum DiffError {
+    /// I/O failure.
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    /// Input is not valid UTF-8 text.
+    #[error("input is not valid UTF-8: {0}")]
+    NotText(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// One aligned row: line from old, new, or both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    /// Line present in both at same position.
+    Equal(String),
+    /// Line only in old.
+    Delete(String),
+    /// Line only in new.
+    Insert(String),
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+/// A hunk of changes with surrounding context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    /// 1-based old start line.
+    pub old_start: usize,
+    /// Count of old lines covered (context + deletions).
+    pub old_count: usize,
+    /// 1-based new start line.
+    pub new_start: usize,
+    /// Count of new lines covered (context + insertions).
+    pub new_count: usize,
+    /// The ops in this hunk (Equal/Delete/Insert).
+    pub ops: Vec<Op>,
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// Read a file as lines (strips `\n`, keeps `\r` if present — caller
+/// decides on `--strip-cr`). Errors on invalid UTF-8.
+pub fn read_lines(path: &Path) -> Result<Vec<String>, DiffError> {
+    let bytes = fs::read(path)?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| DiffError::NotText(path.display().to_string()))?;
+    Ok(split_lines(&text))
+}
+
+/// Split text into lines without terminators. A trailing newline does
+/// not produce a phantom empty line (POSIX text semantics).
+pub fn split_lines(text: &str) -> Vec<String> {
+    text.lines().map(|s| s.to_string()).collect()
+}
+
+/// Half-open line range within one sequence.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    s: usize,
+    e: usize,
+}
+
+/// Compute the edit script between two line sequences using patience
+/// diff. Returns ops in order.
+pub fn diff_lines(old: &[String], new: &[String]) -> Vec<Op> {
+    let mut ops = Vec::new();
+    diff_range(
+        old,
+        new,
+        Span { s: 0, e: old.len() },
+        Span { s: 0, e: new.len() },
+        &mut ops,
+        0,
+    );
+    ops
+}
+
+fn diff_range(old: &[String], new: &[String], os: Span, ns: Span, ops: &mut Vec<Op>, depth: usize) {
+    let (mut os_i, oe) = (os.s, os.e);
+    let (mut ns_i, ne) = (ns.s, ns.e);
+    // Common prefix → Equal ops.
+    while os_i < oe && ns_i < ne && old[os_i] == new[ns_i] {
+        ops.push(Op::Equal(old[os_i].clone()));
+        os_i += 1;
+        ns_i += 1;
     }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
+    // Common suffix → remember bounds, emit after the changed region.
+    let mut send_o = oe;
+    let mut send_n = ne;
+    while send_o > os_i && send_n > ns_i && old[send_o - 1] == new[send_n - 1] {
+        send_o -= 1;
+        send_n -= 1;
     }
 
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+    if os_i == send_o {
+        for l in &new[ns_i..send_n] {
+            ops.push(Op::Insert(l.clone()));
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+    } else if ns_i == send_n {
+        for l in &old[os_i..send_o] {
+            ops.push(Op::Delete(l.clone()));
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+    } else {
+        let anchors = patience_anchors(&old[os_i..send_o], &new[ns_i..send_n]);
+        if anchors.is_empty() || depth > 64 {
+            lcs_fallback(old, os_i, send_o, new, ns_i, send_n, ops);
+        } else {
+            let mut cur_o = os_i;
+            let mut cur_n = ns_i;
+            for &(ao, an) in &anchors {
+                let ao_abs = os_i + ao;
+                let an_abs = ns_i + an;
+                diff_range(
+                    old,
+                    new,
+                    Span {
+                        s: cur_o,
+                        e: ao_abs,
+                    },
+                    Span {
+                        s: cur_n,
+                        e: an_abs,
+                    },
+                    ops,
+                    depth + 1,
+                );
+                ops.push(Op::Equal(old[ao_abs].clone()));
+                cur_o = ao_abs + 1;
+                cur_n = an_abs + 1;
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            diff_range(
+                old,
+                new,
+                Span {
+                    s: cur_o,
+                    e: send_o,
+                },
+                Span {
+                    s: cur_n,
+                    e: send_n,
+                },
+                ops,
+                depth + 1,
+            );
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
+    // Suffix equals (old[send_o..oe] == new[send_n..ne] pairwise).
+    for l in &old[send_o..oe] {
+        ops.push(Op::Equal(l.clone()));
     }
+}
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+/// Find anchor pairs (old_idx, new_idx) of lines that occur exactly
+/// once in each range, ordered by LIS on new positions.
+fn patience_anchors(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
+    let mut old_pos: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut new_pos: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, l) in old.iter().enumerate() {
+        old_pos.entry(l.as_str()).or_default().push(i);
+    }
+    for (i, l) in new.iter().enumerate() {
+        new_pos.entry(l.as_str()).or_default().push(i);
+    }
+    // candidates: line unique in both
+    let mut cand: Vec<(usize, usize)> = Vec::new();
+    for (line, ops_) in &old_pos {
+        if ops_.len() == 1 {
+            if let Some(nps) = new_pos.get(*line) {
+                if nps.len() == 1 {
+                    cand.push((ops_[0], nps[0]));
                 }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    }
+    // sort by old pos, LIS on new pos
+    cand.sort();
+    lis_pairs(cand)
+}
+
+/// Longest increasing subsequence over the `b` coordinate.
+fn lis_pairs(pairs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if pairs.is_empty() {
+        return pairs;
+    }
+    // patience sorting: tails[k] = index into pairs of smallest tail
+    // for LIS length k+1
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (i, &(_, b)) in pairs.iter().enumerate() {
+        // binary search: first tail with b' >= b → replace
+        let mut lo = 0usize;
+        let mut hi = tails.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if pairs[tails[mid]].1 < b {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0 {
+            prev[i] = Some(tails[lo - 1]);
+        }
+        if lo == tails.len() {
+            tails.push(i);
+        } else {
+            tails[lo] = i;
         }
     }
+    let mut out = Vec::new();
+    let mut cur = tails.last().copied();
+    while let Some(i) = cur {
+        out.push(pairs[i]);
+        cur = prev[i];
+    }
+    out.reverse();
+    out
+}
+
+/// LCS fallback for small regions via DP; larger regions emit
+/// delete-all + insert-all (documented degradation).
+fn lcs_fallback(
+    old: &[String],
+    os: usize,
+    oe: usize,
+    new: &[String],
+    ns: usize,
+    ne: usize,
+    ops: &mut Vec<Op>,
+) {
+    let n = oe - os;
+    let m = ne - ns;
+    if n == 0 || m == 0 || n.saturating_mul(m) > 4_000_000 {
+        for l in &old[os..oe] {
+            ops.push(Op::Delete(l.clone()));
+        }
+        for l in &new[ns..ne] {
+            ops.push(Op::Insert(l.clone()));
+        }
+        return;
+    }
+    // DP LCS lengths
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[os + i] == new[ns + j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[os + i] == new[ns + j] {
+            ops.push(Op::Equal(old[os + i].clone()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push(Op::Delete(old[os + i].clone()));
+            i += 1;
+        } else {
+            ops.push(Op::Insert(new[ns + j].clone()));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(Op::Delete(old[os + i].clone()));
+        i += 1;
+    }
+    while j < m {
+        ops.push(Op::Insert(new[ns + j].clone()));
+        j += 1;
+    }
+    // index loops here are over dp coordinates, not slices — fine
+}
+
+/// Group ops into hunks with `context` equal lines around changes.
+pub fn hunks(ops: &[Op], context: usize) -> Vec<Hunk> {
+    // find change indices
+    let mut change_idx: Vec<usize> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if !matches!(op, Op::Equal(_)) {
+            change_idx.push(i);
+        }
+    }
+    if change_idx.is_empty() {
+        return Vec::new();
+    }
+    // merge change regions separated by <= 2*context equals
+    let mut regions: Vec<(usize, usize)> = Vec::new(); // op-index ranges incl context
+    let mut start = change_idx[0].saturating_sub(context);
+    let mut end = (change_idx[0] + 1 + context).min(ops.len());
+    for &ci in &change_idx[1..] {
+        let s = ci.saturating_sub(context);
+        let e = (ci + 1 + context).min(ops.len());
+        if s <= end {
+            end = end.max(e);
+        } else {
+            regions.push((start, end));
+            start = s;
+            end = e;
+        }
+    }
+    regions.push((start, end));
+
+    // compute old/new line numbers
+    let mut old_ln = 1usize;
+    let mut new_ln = 1usize;
+    // prefix counts up to each op index — compute lazily per hunk
+    let mut line_at: Vec<(usize, usize)> = Vec::with_capacity(ops.len() + 1);
+    for op in ops {
+        line_at.push((old_ln, new_ln));
+        match op {
+            Op::Equal(_) => {
+                old_ln += 1;
+                new_ln += 1;
+            }
+            Op::Delete(_) => old_ln += 1,
+            Op::Insert(_) => new_ln += 1,
+        }
+    }
+    line_at.push((old_ln, new_ln));
+
+    let mut out = Vec::new();
+    for (s, e) in regions {
+        let (os, ns) = line_at[s];
+        let (oe, ne) = line_at[e];
+        let old_count = oe.saturating_sub(os);
+        let new_count = ne.saturating_sub(ns);
+        if old_count == 0 && new_count == 0 {
+            continue;
+        }
+        // GNU prints start-1 when count is 0
+        let old_start = if old_count == 0 {
+            os.saturating_sub(1)
+        } else {
+            os
+        };
+        let new_start = if new_count == 0 {
+            ns.saturating_sub(1)
+        } else {
+            ns
+        };
+        out.push(Hunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            ops: ops[s..e].to_vec(),
+        });
+    }
+    out
+}
+
+/// Render unified diff body (without file headers).
+pub fn render_unified(hunks: &[Hunk]) -> String {
+    let mut out = String::new();
+    for h in hunks {
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            h.old_start, h.old_count, h.new_start, h.new_count
+        ));
+        for op in &h.ops {
+            match op {
+                Op::Equal(l) => {
+                    out.push(' ');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Op::Delete(l) => {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                Op::Insert(l) => {
+                    out.push('+');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Render full unified diff with `---`/`+++` headers.
+pub fn render_full(old_label: &str, new_label: &str, hunks: &[Hunk]) -> String {
+    if hunks.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("--- {old_label}\n+++ {new_label}\n");
+    out.push_str(&render_unified(hunks));
+    out
+}
+
+/// Compare two texts end-to-end; returns (ops, hunks).
+pub fn compare_texts(old: &str, new: &str, context: usize) -> (Vec<Op>, Vec<Hunk>) {
+    let o = split_lines(old);
+    let n = split_lines(new);
+    let ops = diff_lines(&o, &n);
+    let h = hunks(&ops, context);
+    (ops, h)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn identical_is_empty() {
+        let (ops, h) = compare_texts("a\nb\nc\n", "a\nb\nc\n", 3);
+        assert!(h.is_empty());
+        assert_eq!(ops.len(), 3);
+        assert!(ops.iter().all(|o| matches!(o, Op::Equal(_))));
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    fn simple_change() {
+        let (ops, h) = compare_texts("a\nb\nc\n", "a\nX\nc\n", 1);
+        assert_eq!(h.len(), 1);
+        let hk = &h[0];
+        assert_eq!(hk.old_count, 3);
+        assert_eq!(hk.new_count, 3);
+        let s = render_unified(&h);
+        assert!(s.contains("-b\n"));
+        assert!(s.contains("+X\n"));
+        let _ = ops;
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    fn pure_insert() {
+        let (_, h) = compare_texts("a\nc\n", "a\nb\nc\n", 3);
+        assert_eq!(h.len(), 1);
+        assert!(render_unified(&h).contains("+b"));
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn pure_delete() {
+        let (_, h) = compare_texts("a\nb\nc\n", "a\nc\n", 3);
+        assert_eq!(h.len(), 1);
+        assert!(render_unified(&h).contains("-b"));
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn context_splits_hunks() {
+        // changes far apart → 2 hunks with context=1
+        let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+        let new = "A\n2\n3\n4\n5\n6\n7\n8\nB\n";
+        let (_, h) = compare_texts(old, new, 1);
+        assert_eq!(h.len(), 2, "hunks: {h:?}");
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn patience_anchor_case() {
+        // classic patience scenario: moved block
+        let old = "a\nb\nc\nd\ne\n";
+        let new = "a\nd\ne\nb\nc\n";
+        let (_, h) = compare_texts(old, new, 3);
+        assert!(!h.is_empty());
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn empty_vs_content() {
+        let (_, h) = compare_texts("", "x\ny\n", 3);
+        assert_eq!(h.len(), 1);
+        let s = render_unified(&h);
+        assert!(s.contains("+x") && s.contains("+y"));
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn lis_pairs_orders() {
+        let pairs = vec![(0, 5), (1, 2), (2, 7), (3, 4)];
+        let lis = lis_pairs(pairs);
+        // LIS on b: (1,2),(3,4) or (0,5)... b seq 5,2,7,4 → LIS len2: (2,7)?
+        // valid LIS: (1,2),(2,7) or (1,2),(3,4) or (0,5),(2,7)
+        assert!(lis.len() >= 2);
+        let bs: Vec<usize> = lis.iter().map(|p| p.1).collect();
+        let mut sorted = bs.clone();
+        sorted.sort();
+        assert_eq!(bs, sorted, "LIS must be increasing: {lis:?}");
     }
 }
