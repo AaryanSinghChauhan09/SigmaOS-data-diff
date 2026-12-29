@@ -1,4 +1,4 @@
-# SigmaOS-data-diff
+# SigmaOS-SigmaOS-data-diff
 
 Line-based text diff for SigmaOS — patience-diff engine emitting
 unified (`diff -u`-style) hunks.
