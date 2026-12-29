@@ -1,4 +1,4 @@
-# STATUS — SigmaOS-SigmaOS-data-diff
+# STATUS — SigmaOS-data-diff
 
 - Status: Beta
 - Implementation: complete
