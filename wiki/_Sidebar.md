@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [data-diff_Wiki](data-diff_Wiki.md) — SigmaOS-data-diff Component Wiki
+- [Development-Plan](Development-Plan.md) — SigmaOS-data-diff — Development Plan
 
 ## Fleet
 
